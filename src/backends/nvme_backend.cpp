@@ -249,18 +249,7 @@ struct NvmeBackend::Impl {
         }
 
         if (file != INVALID_HANDLE_VALUE) {
-            std::vector<OVERLAPPED*> to_cancel;
-            {
-                std::lock_guard lock(mu);
-                to_cancel.reserve(pending.size());
-                for (const auto& [ov, weak] : pending) {
-                    (void)weak;
-                    to_cancel.push_back(ov);
-                }
-            }
-            for (OVERLAPPED* ov : to_cancel) {
-                CancelIoEx(file, ov);  // failure = op already completed
-            }
+            CancelIoEx(file, nullptr);  // cancel all overlapped I/O on this handle
         }
 
         if (iocp != nullptr) {
@@ -483,6 +472,12 @@ StorageBackend::Info NvmeBackend::open(const std::string& path,
         if (!sync_read(impl_->file, &existing, sizeof(existing), got)) {
             const DWORD err = GetLastError();
             close();
+            // An overlapped read of an empty file fails with end-of-file
+            // instead of returning zero bytes.
+            if (err == ERROR_HANDLE_EOF) {
+                throw Error(ErrorCode::StoreCorrupt,
+                            "existing store has truncated header", path);
+            }
             throw Error(ErrorCode::Io, windows_error(err, "ReadFile(header)"), path);
         }
         if (got != sizeof(existing)) {
@@ -553,6 +548,12 @@ StorageBackend::Info NvmeBackend::open(const std::string& path,
     if (impl_->iocp == nullptr) {
         const DWORD err = GetLastError();
         close();
+        if (created) {
+            try {
+                destroy_file(path);
+            } catch (...) {
+            }
+        }
         throw Error(ErrorCode::Io, windows_error(err, "CreateIoCompletionPort"));
     }
 
@@ -564,6 +565,12 @@ StorageBackend::Info NvmeBackend::open(const std::string& path,
         }
     } catch (...) {
         close();
+        if (created) {
+            try {
+                destroy_file(path);
+            } catch (...) {
+            }
+        }
         throw;
     }
 
@@ -800,16 +807,8 @@ void NvmeBackend::flush() {
 void NvmeBackend::cancel_all() {
     std::lock_guard lifecycle_lock(lifecycle_mu_);
     if (!opened_) return;
-    std::vector<OVERLAPPED*> ovs;
-    {
-        std::lock_guard lock(impl_->mu);
-        for (auto& [ov, weak] : impl_->pending) {
-            (void)weak;
-            ovs.push_back(ov);
-        }
-    }
-    for (OVERLAPPED* ov : ovs) {
-        CancelIoEx(impl_->file, ov);
+    if (impl_->file != INVALID_HANDLE_VALUE) {
+        CancelIoEx(impl_->file, nullptr);
     }
 }
 
@@ -1147,6 +1146,12 @@ StorageBackend::Info NvmeBackend::open(const std::string& path,
         }
     } catch (...) {
         close();
+        if (created) {
+            try {
+                destroy_file(path);
+            } catch (...) {
+            }
+        }
         throw;
     }
 

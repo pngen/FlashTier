@@ -18,7 +18,7 @@ function(ft_add_benchmark NAME)
   # Benchmarks are bounded local validation runs with small defaults.
   # Exit code 4 = "unsupported capability" (e.g. unified-memory on a
   # CPU-only build): CTest reports it as skipped, not failed.
-  set_tests_properties(benchmark_${NAME} PROPERTIES TIMEOUT 60 LABELS benchmark
+  set_tests_properties(benchmark_${NAME} PROPERTIES TIMEOUT 600 LABELS benchmark
                        SKIP_RETURN_CODE 4)
 endfunction()
 

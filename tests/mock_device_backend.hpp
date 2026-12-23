@@ -42,7 +42,8 @@ public:
         std::shared_ptr<Hooks> hooks; // optional run-time control
     };
 
-    explicit MockDeviceBackend(Config config = Config{}) : cfg_(std::move(config)) {}
+    MockDeviceBackend() : cfg_(Config{}) {}
+    explicit MockDeviceBackend(Config config) : cfg_(std::move(config)) {}
 
     std::string backend_name() const override { return "mock"; }
     BackendVendor vendor() const override { return BackendVendor::Virtual; }

@@ -14,7 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#if defined(_M_IX86) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif
 #else
@@ -92,7 +92,7 @@ std::string cpu_architecture() {
 #endif
 }
 
-std::string trim_cpu_name(std::string value) {
+[[maybe_unused]] std::string trim_cpu_name(std::string value) {
     const auto whitespace = [](char ch) {
         return ch == '\0' || ch == ' ' || ch == '\t' || ch == '\r' ||
                ch == '\n';
@@ -104,7 +104,7 @@ std::string trim_cpu_name(std::string value) {
 }
 
 std::string cpu_model() {
-#if defined(_WIN32) && (defined(_M_IX86) || defined(_M_X64))
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
     std::array<int, 4> registers{};
     __cpuid(registers.data(), static_cast<int>(0x80000000u));
     if (static_cast<unsigned>(registers[0]) >= 0x80000004u) {
@@ -165,7 +165,26 @@ std::filesystem::path capacity_probe_directory(const std::string& path) {
             candidate = std::filesystem::current_path(ec);
         }
     } else {
+#if defined(_WIN32)
+        if (path.find('\0') != std::string::npos ||
+            path.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            return {};
+        }
+        const int input_size = static_cast<int>(path.size());
+        const int wide_size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                                   path.data(), input_size,
+                                                   nullptr, 0);
+        if (wide_size <= 0) return {};
+        std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                path.data(), input_size,
+                                wide.data(), wide_size) != wide_size) {
+            return {};
+        }
+        candidate = std::filesystem::path(wide);
+#else
         candidate = std::filesystem::path(path);
+#endif
         if (candidate.is_relative()) {
             const std::filesystem::path absolute =
                 std::filesystem::absolute(candidate, ec);

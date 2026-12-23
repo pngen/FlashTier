@@ -82,6 +82,34 @@ std::string path_to_utf8(const std::filesystem::path& path) {
     return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
+std::filesystem::path utf8_to_path(const std::string& path) {
+#if defined(_WIN32)
+    if (path.find('\0') != std::string::npos ||
+        path.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "path is invalid UTF-8 or too long", path);
+    }
+    const int input_size = static_cast<int>(path.size());
+    const int wide_size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                               path.data(), input_size,
+                                               nullptr, 0);
+    if (wide_size <= 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "path is not valid UTF-8", path);
+    }
+    std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            path.data(), input_size,
+                            wide.data(), wide_size) != wide_size) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "path could not be converted from UTF-8", path);
+    }
+    return std::filesystem::path(wide);
+#else
+    return std::filesystem::path(path);
+#endif
+}
+
 // Bound on re-planning an allocation whose tier filled up between the plan
 // and the reservation.
 constexpr int kPlacementAttempts = 64;
@@ -89,7 +117,11 @@ constexpr int kPlacementAttempts = 64;
 }  // namespace
 
 Runtime::Runtime(const Config& cfg)
-    : cfg_(cfg), instance_id_(next_runtime_instance_id()) {}
+    : cfg_(cfg), instance_id_(next_runtime_instance_id()) {
+    // MinGW sets a shared_mutex up at its first use, and that must not be a use
+    // by two threads at once: one of them would go on without the lock.
+    std::lock_guard<std::shared_mutex> first_use(lifecycle_mu_);
+}
 
 Runtime::~Runtime() noexcept {
     try {
@@ -174,7 +206,19 @@ void Runtime::start() {
                         "cannot determine free device memory; refusing to guess budgets");
         }
         if (cfg_.vram_budget_bytes != 0) {
+            if (cfg_.vram_budget_bytes > free_device) {
+                throw Error(ErrorCode::Budget,
+                            "device-memory budget exceeds currently free device memory",
+                            "budget " + std::to_string(cfg_.vram_budget_bytes) +
+                                " free " + std::to_string(free_device));
+            }
             vram_limit = round_down(cfg_.vram_budget_bytes, cfg_.page_size);
+            const uint64_t reserve = static_cast<uint64_t>(
+                static_cast<double>(vram_limit) * cfg_.vram_reserve_margin);
+            if (vram_limit == 0 || vram_limit - reserve < cfg_.page_size) {
+                throw Error(ErrorCode::Budget,
+                            "effective device-memory budget is smaller than one page");
+            }
         } else {
             vram_limit = round_down(
                 static_cast<uint64_t>(static_cast<double>(free_device) * cfg_.auto_vram_fraction),
@@ -189,6 +233,13 @@ void Runtime::start() {
         device_stream_ = device_->create_stream();
     }
 
+    if (cfg_.host_budget_bytes != 0 &&
+        (info_.free_ram_bytes == 0 || cfg_.host_budget_bytes > info_.free_ram_bytes)) {
+        throw Error(ErrorCode::Budget,
+                    "host budget exceeds detected free system memory",
+                    "budget " + std::to_string(cfg_.host_budget_bytes) +
+                        " free " + std::to_string(info_.free_ram_bytes));
+    }
     const uint64_t host_limit =
         cfg_.host_budget_bytes != 0
             ? round_down(cfg_.host_budget_bytes, cfg_.page_size)
@@ -223,6 +274,16 @@ void Runtime::start() {
         }
     }
 
+    if (cfg_.nvme_budget_bytes != 0 &&
+        (cfg_.nvme_budget_bytes > std::numeric_limits<uint64_t>::max() - cfg_.page_size ||
+         info_.disk_free_bytes == 0 ||
+         cfg_.nvme_budget_bytes + cfg_.page_size > info_.disk_free_bytes)) {
+        throw Error(ErrorCode::Budget,
+                    "NVMe budget plus store header exceeds detected free disk space",
+                    "payload " + std::to_string(cfg_.nvme_budget_bytes) +
+                        " header " + std::to_string(cfg_.page_size) +
+                        " free " + std::to_string(info_.disk_free_bytes));
+    }
     const uint64_t nvme_limit =
         cfg_.nvme_budget_bytes != 0
             ? round_down(cfg_.nvme_budget_bytes, cfg_.page_size)
@@ -282,7 +343,7 @@ void Runtime::start() {
     // Telemetry.
     const std::string dir = cfg_.output_dir.empty() ? "." : cfg_.output_dir;
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    std::filesystem::create_directories(utf8_to_path(dir), ec);
     const std::string base =
         dir + "/flashtier-telemetry-" + std::to_string(::time(nullptr)) + "-" +
         std::to_string(process_id()) + "-" + std::to_string(instance_id_) + "-" +
@@ -332,7 +393,8 @@ void Runtime::shutdown() {
         std::lock_guard lock(queue_mu_);
         running_ = false;
         stopping_ = true;
-        cancelled.swap(queue_);
+        cancelled.swap(demand_queue_);
+        prefetch_queue_.clear();
         pending_prefetches_.clear();
     }
     const auto cancelled_error = std::make_exception_ptr(
@@ -384,7 +446,8 @@ void Runtime::shutdown_locked() {
         std::lock_guard lock(queue_mu_);
         running_ = false;
         stopping_ = true;
-        cancelled.swap(queue_);
+        cancelled.swap(demand_queue_);
+        prefetch_queue_.clear();
         pending_prefetches_.clear();
     }
     const auto cancelled_error = std::make_exception_ptr(
@@ -608,9 +671,21 @@ PageId Runtime::allocate_page(uint64_t logical_bytes, SemanticClass cls,
         Tier planned;
         {
             std::lock_guard lock(state_mu_);
+            uint64_t reclaimable_nvme = 0;
+            table_.for_each([&](const PageMetadata& p) {
+                if (!p.in_flight &&
+                    p.nvme_offset != PageMetadata::kInvalidOffset &&
+                    (p.state == PageState::ResidentVram ||
+                     p.state == PageState::ResidentHost)) {
+                    reclaimable_nvme += p.allocation_size;
+                }
+            });
+            const uint64_t nvme_used = nvme_budget_.used();
+            const uint64_t effective_nvme_used =
+                nvme_used > reclaimable_nvme ? nvme_used - reclaimable_nvme : 0;
             planner_->set_budgets(Planner::Budgets{
                 vram_budget_.limit(), vram_budget_.reserve_bytes(), vram_budget_.used(),
-                host_.limit(), host_.used(), nvme_budget_.limit(), nvme_budget_.used()});
+                host_.limit(), host_.used(), nvme_budget_.limit(), effective_nvme_used});
             planned = planner_->choose_allocation_tier(alloc_size, cfg_.use_pageable_fallback);
         }
         switch (planned) {
@@ -688,6 +763,7 @@ void Runtime::free_page(PageId id) {
     // Released entry until its resources are gone makes concurrent demand
     // or prefetch work fail cleanly instead of touching freed memory.
     PageMetadata m;
+    bool wasted_prefetch = false;
     {
         std::unique_lock lock(state_mu_);
         while (true) {
@@ -718,11 +794,12 @@ void Runtime::free_page(PageId id) {
                     state_cv_.wait(lock);
                     continue;
             }
-            prefetched_pages_.erase(id.value);
+            wasted_prefetch = prefetched_pages_.erase(id.value) != 0;
             break;
         }
     }
     remove_queued_prefetch(id);
+    if (wasted_prefetch) emit_prefetch_waste(id, "freed");
 
     std::exception_ptr first_error;
     bool resource_release_failed = false;
@@ -821,7 +898,8 @@ void Runtime::write_page_impl(PageId id, const void* data) {
         m = wait_settled(id);
     }
 
-    const uint64_t bytes = m.allocation_size;
+    const uint64_t logical = m.logical_size;
+    const uint64_t alloc = m.allocation_size;
     const double stall_us =
         std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
     Tier access_tier = m.current_tier;
@@ -830,7 +908,7 @@ void Runtime::write_page_impl(PageId id, const void* data) {
     // claim (which also needs the lock) can never free the buffer we are
     // copying from or into. If the page was evicted to NVMe between the
     // settle above and the lock, re-demand it and retry.
-    const uint64_t checksum = fnv1a64(data, bytes);
+    const uint64_t checksum = fnv1a64(data, logical);
     bool written = false;
     const auto write_deadline = Clock::now() + std::chrono::seconds(5);
     while (Clock::now() < write_deadline) {
@@ -839,12 +917,16 @@ void Runtime::write_page_impl(PageId id, const void* data) {
             std::lock_guard lock(state_mu_);
             const PageMetadata cur = table_.copy_of(id);
             if (cur.state == PageState::ResidentHost) {
-                std::memcpy(cur.host_ptr, data, bytes);
+                std::memcpy(cur.host_ptr, data, logical);
+                if (alloc > logical) {
+                    std::memset(static_cast<uint8_t*>(cur.host_ptr) + logical, 0,
+                                alloc - logical);
+                }
                 done = true;
             } else if (cur.state == PageState::ResidentVram) {
-                std::vector<uint8_t> staging(bytes);
-                std::memcpy(staging.data(), data, bytes);
-                device_copy_h2d(cur.vram_ptr, staging.data(), bytes);
+                std::vector<uint8_t> staging(alloc, 0);
+                std::memcpy(staging.data(), data, logical);
+                device_copy_h2d(cur.vram_ptr, staging.data(), alloc);
                 done = true;
             } else if (cur.state == PageState::Error ||
                        cur.state == PageState::Released ||
@@ -886,7 +968,7 @@ void Runtime::write_page_impl(PageId id, const void* data) {
     ev.type = EventType::PageWrite;
     ev.page_id = id.value;
     ev.src = access_tier;
-    ev.bytes = bytes;
+    ev.bytes = logical;
     ev.cache_hit = access_tier == Tier::Vram;
     ev.stall_us = stall_us;
     ev.prefetch_hit = prefetch_hit;
@@ -916,7 +998,7 @@ void Runtime::read_page(PageId id, void* out) {
         m = wait_settled(id);
     }
 
-    const uint64_t bytes = m.allocation_size;
+    const uint64_t logical = m.logical_size;
     const double stall_us =
         std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
     Tier access_tier = m.current_tier;
@@ -933,12 +1015,12 @@ void Runtime::read_page(PageId id, void* out) {
             std::lock_guard lock(state_mu_);
             const PageMetadata cur = table_.copy_of(id);
             if (cur.state == PageState::ResidentHost) {
-                std::memcpy(out, cur.host_ptr, bytes);
+                std::memcpy(out, cur.host_ptr, logical);
                 done = true;
             } else if (cur.state == PageState::ResidentVram) {
-                std::vector<uint8_t> staging(bytes);
-                device_copy_d2h(staging.data(), cur.vram_ptr, bytes);
-                std::memcpy(out, staging.data(), bytes);
+                std::vector<uint8_t> staging(logical);
+                device_copy_d2h(staging.data(), cur.vram_ptr, logical);
+                std::memcpy(out, staging.data(), logical);
                 done = true;
             }
             if (done) {
@@ -971,7 +1053,7 @@ void Runtime::read_page(PageId id, void* out) {
     ev.type = EventType::PageRead;
     ev.page_id = id.value;
     ev.src = access_tier;
-    ev.bytes = bytes;
+    ev.bytes = logical;
     ev.cache_hit = access_tier == Tier::Vram;
     ev.stall_us = demand_fault ? stall_us : 0.0;
     ev.prefetch_hit = prefetch_hit;
@@ -1026,6 +1108,7 @@ void Runtime::demote_to_host(PageId id) {
 }
 
 void Runtime::demote_to_host_impl(PageId id) {
+    remove_queued_prefetch(id);
     for (int attempt = 0; attempt < 16; ++attempt) {
         PageMetadata m = wait_settled(id);
         if (m.state == PageState::ResidentHost) return;
@@ -1050,6 +1133,7 @@ void Runtime::demote_to_host_impl(PageId id) {
 void Runtime::demote_to_nvme(PageId id) {
     std::shared_lock lifecycle_lock(lifecycle_mu_);
     require_running();
+    remove_queued_prefetch(id);
     for (int attempt = 0; attempt < 16; ++attempt) {
         PageMetadata m = wait_settled(id);
         if (m.state == PageState::ResidentNvme) return;
@@ -1074,40 +1158,59 @@ void Runtime::demote_to_nvme(PageId id) {
 void Runtime::evict(PageId id) {
     std::shared_lock lifecycle_lock(lifecycle_mu_);
     require_running();
-    PageMetadata m = wait_settled(id);
-    if (m.state == PageState::ResidentNvme) return;
-    if (m.state == PageState::ResidentVram && !m.dirty && m.has_nvme_copy) {
-        // Clean page with a valid NVMe copy: drop without any transfer.
-        // Re-checked under the lock so it cannot race another claim.
-        bool dropped = false;
-        {
-            std::lock_guard lock(state_mu_);
-            const PageMetadata cur = table_.copy_of(id);
-            if (!cur.dirty && cur.has_nvme_copy && !cur.in_flight &&
-                cur.state == PageState::ResidentVram) {
-                device_free(cur.vram_ptr);
-                vram_budget_.release(cur.allocation_size);
-                table_.with(id, [&](PageMetadata& p) {
-                    p.vram_ptr = nullptr;
-                    p.transition(PageState::ResidentNvme);
-                });
-                prefetched_pages_.erase(id.value);
-                dropped = true;
+    remove_queued_prefetch(id);
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        PageMetadata m = wait_settled(id);
+        if (m.pinned || m.state == PageState::ResidentNvme) return;
+        if (m.state == PageState::ResidentVram) {
+            if (!m.dirty && m.has_nvme_copy) {
+                // Clean page with a valid NVMe copy: drop without any transfer.
+                // Re-checked under the lock so it cannot race another claim.
+                bool dropped = false;
+                bool wasted_prefetch = false;
+                {
+                    std::lock_guard lock(state_mu_);
+                    const PageMetadata cur = table_.copy_of(id);
+                    if (!cur.pinned && !cur.dirty && cur.has_nvme_copy &&
+                        !cur.in_flight && cur.state == PageState::ResidentVram) {
+                        device_free(cur.vram_ptr);
+                        vram_budget_.release(cur.allocation_size);
+                        table_.with(id, [&](PageMetadata& p) {
+                            p.vram_ptr = nullptr;
+                            p.transition(PageState::ResidentNvme);
+                        });
+                        wasted_prefetch = prefetched_pages_.erase(id.value) != 0;
+                        dropped = true;
+                    }
+                }
+                if (dropped) {
+                    if (wasted_prefetch) emit_prefetch_waste(id, "evicted");
+                    TelemetryEvent ev;
+                    ev.type = EventType::Evict;
+                    ev.page_id = id.value;
+                    ev.src = Tier::Vram;
+                    ev.dst = Tier::Nvme;
+                    ev.bytes = m.allocation_size;
+                    ev.reason = "drop_clean";
+                    emit_event(ev);
+                    return;
+                }
             }
+            evict_vram_to_host(id, /*respect_pin=*/true);
+            m = wait_settled(id);
+            if (m.pinned || m.state != PageState::ResidentVram) return;
+            continue;
         }
-        if (dropped) {
-            TelemetryEvent ev;
-            ev.type = EventType::Evict;
-            ev.page_id = id.value;
-            ev.src = Tier::Vram;
-            ev.dst = Tier::Nvme;
-            ev.bytes = m.allocation_size;
-            ev.reason = "drop_clean";
-            emit_event(ev);
-            return;
+        if (m.state == PageState::ResidentHost) {
+            evict_host_to_nvme(id, /*respect_pin=*/true);
+            m = wait_settled(id);
+            if (m.pinned || m.state == PageState::ResidentNvme) return;
+            continue;
         }
+        throw Error(ErrorCode::State, "cannot evict page in current state",
+                    id.to_string());
     }
-    demote_to_host_impl(id);
+    throw Error(ErrorCode::State, "page did not settle during eviction", id.to_string());
 }
 
 void Runtime::pin(PageId id, bool pinned) {
@@ -1170,7 +1273,7 @@ void Runtime::fill_page(PageId id) {
         std::lock_guard lock(state_mu_);
         m = table_.copy_of(id);
     }
-    std::vector<uint8_t> buf(m.allocation_size);
+    std::vector<uint8_t> buf(m.logical_size);
     fill_pattern(buf.data(), buf.size(), cfg_.seed, id.value);
     write_page_impl(id, buf.data());
 }
@@ -1188,7 +1291,7 @@ void Runtime::verify_page(PageId id) {
     // claim can never free the buffer we copy from (see write_page). If the
     // page was evicted to NVMe between the settle and the lock, re-demand
     // it and retry.
-    std::vector<uint8_t> buf(m.allocation_size);
+    std::vector<uint8_t> buf(m.logical_size);
     bool copied = false;
     const auto verify_deadline = Clock::now() + std::chrono::seconds(5);
     while (Clock::now() < verify_deadline) {
@@ -1354,10 +1457,20 @@ void Runtime::worker_loop() {
         Request req;
         {
             std::unique_lock lock(queue_mu_);
-            queue_cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-            if (stopping_ && queue_.empty()) return;
-            req = std::move(queue_.front());
-            queue_.pop_front();
+            queue_cv_.wait(lock, [this] {
+                return stopping_ || !demand_queue_.empty() ||
+                       !prefetch_queue_.empty();
+            });
+            if (stopping_ && demand_queue_.empty() && prefetch_queue_.empty()) {
+                return;
+            }
+            if (!demand_queue_.empty()) {
+                req = std::move(demand_queue_.front());
+                demand_queue_.pop_front();
+            } else {
+                req = std::move(prefetch_queue_.front());
+                prefetch_queue_.pop_front();
+            }
         }
         // A producer may be blocked on the bounded queue. Popping is the
         // state change that satisfies its predicate, so it must notify.
@@ -1366,19 +1479,20 @@ void Runtime::worker_loop() {
         std::shared_ptr<std::promise<void>> promise =
             std::static_pointer_cast<std::promise<void>>(req.completion);
         const bool is_prefetch = req.kind == Request::Kind::Prefetch;
-        if (is_prefetch) mark_prefetched(req.page);
+        const bool mark_prefetch = is_prefetch || req.promoted_from_prefetch;
+        if (mark_prefetch) mark_prefetched(req.page);
         try {
             load_page(req.page, req.target);
             if (promise) promise->set_value();
         } catch (const Error& e) {
-            if (is_prefetch) {
+            if (mark_prefetch) {
                 std::lock_guard lock(state_mu_);
                 prefetched_pages_.erase(req.page.value);
             }
             if (e.code() != ErrorCode::Cancelled) record_error(e);
             if (promise) promise->set_exception(std::current_exception());
         } catch (const std::exception& e) {
-            if (is_prefetch) {
+            if (mark_prefetch) {
                 std::lock_guard lock(state_mu_);
                 prefetched_pages_.erase(req.page.value);
             }
@@ -1387,7 +1501,7 @@ void Runtime::worker_loop() {
             record_error(err);
             if (promise) promise->set_exception(std::current_exception());
         } catch (...) {
-            if (is_prefetch) {
+            if (mark_prefetch) {
                 std::lock_guard lock(state_mu_);
                 prefetched_pages_.erase(req.page.value);
             }
@@ -1411,14 +1525,25 @@ void Runtime::submit_demand(PageId id, Tier target) {
         std::unique_lock lock(queue_mu_);
         const std::size_t capacity = static_cast<std::size_t>(cfg_.queue_depth);
         queue_cv_.wait(lock, [this, capacity] {
-            return stopping_ || !running_ || queue_.size() < capacity;
+            return stopping_ || !running_ || demand_queue_.size() < capacity;
         });
         if (stopping_ || !running_) {
             throw Error(ErrorCode::Cancelled,
                         "cannot submit demand work to a stopped runtime",
                         id.to_string());
         }
-        queue_.push_back(Request{Request::Kind::Demand, id, target, promise});
+        bool promoted = false;
+        for (auto it = prefetch_queue_.begin(); it != prefetch_queue_.end();) {
+            if (it->page == id) {
+                it = prefetch_queue_.erase(it);
+                pending_prefetches_.erase(id.value);
+                promoted = true;
+            } else {
+                ++it;
+            }
+        }
+        demand_queue_.push_back(
+            Request{Request::Kind::Demand, id, target, promoted, promise});
     }
     // Workers and blocked producers share this condition variable: waking a
     // single waiter could pick a producer and leave the request unserved.
@@ -1437,19 +1562,15 @@ void Runtime::submit_prefetch(PageId id, Tier target) {
                         id.to_string());
         }
         duplicate = pending_prefetches_.contains(id.value);
-        const uint64_t requested_capacity =
-            static_cast<uint64_t>(cfg_.queue_depth) + cfg_.prefetch_depth;
-        const std::size_t capacity = static_cast<std::size_t>(std::min<uint64_t>(
-            requested_capacity,
-            static_cast<uint64_t>(std::numeric_limits<std::size_t>::max())));
-        if (!duplicate && queue_.size() < capacity) {
+        const std::size_t capacity = static_cast<std::size_t>(cfg_.prefetch_depth);
+        if (!duplicate && prefetch_queue_.size() < capacity) {
             const auto [pending_it, inserted] = pending_prefetches_.insert(id.value);
             if (!inserted) {
                 duplicate = true;
             } else {
                 try {
-                    queue_.push_back(
-                        Request{Request::Kind::Prefetch, id, target, nullptr});
+                    prefetch_queue_.push_back(
+                        Request{Request::Kind::Prefetch, id, target, false, nullptr});
                     queued = true;
                 } catch (...) {
                     pending_prefetches_.erase(pending_it);
@@ -1464,6 +1585,7 @@ void Runtime::submit_prefetch(PageId id, Tier target) {
         TelemetryEvent ev;
         ev.type = EventType::PrefetchWaste;
         ev.page_id = id.value;
+        ev.prefetch_waste = true;
         ev.reason = "queue_full";
         emit_event(ev);
         return;
@@ -1479,9 +1601,9 @@ void Runtime::remove_queued_prefetch(PageId id) {
     bool removed = false;
     {
         std::lock_guard lock(queue_mu_);
-        for (auto it = queue_.begin(); it != queue_.end();) {
-            if (it->page == id && it->kind == Request::Kind::Prefetch) {
-                it = queue_.erase(it);
+        for (auto it = prefetch_queue_.begin(); it != prefetch_queue_.end();) {
+            if (it->page == id) {
+                it = prefetch_queue_.erase(it);
                 pending_prefetches_.erase(id.value);
                 removed = true;
             } else {
@@ -1612,7 +1734,7 @@ void* Runtime::claim_host_buffer(uint64_t bytes, PageId for_page) {
                 }
                 const std::vector<PageId> ordered = policy_->rank_victims(candidates);
                 for (PageId victim : ordered) {
-                    evict_host_to_nvme(victim);  // claim-atomic; no-op if busy
+                    evict_host_to_nvme(victim, /*respect_pin=*/true);  // claim-atomic; no-op if busy
                     // A victim freed by its owner meanwhile gave its host
                     // memory back as well.
                     const std::optional<PageMetadata> now = table_.find(victim);
@@ -1725,6 +1847,7 @@ void Runtime::ensure_vram_headroom(uint64_t need_bytes) {
             // race another worker's claim on the same page.
             uint64_t drop_bytes = 0;
             bool dropped = false;
+            bool wasted_prefetch = false;
             {
                 std::lock_guard lock(state_mu_);
                 const std::optional<PageMetadata> found = table_.find(d.id);
@@ -1742,12 +1865,13 @@ void Runtime::ensure_vram_headroom(uint64_t need_bytes) {
                         p.vram_ptr = nullptr;
                         p.transition(PageState::ResidentNvme);
                     });
-                    prefetched_pages_.erase(d.id.value);
+                    wasted_prefetch = prefetched_pages_.erase(d.id.value) != 0;
                     drop_bytes = cur.allocation_size;
                     dropped = true;
                 }
             }
             if (dropped) {
+                if (wasted_prefetch) emit_prefetch_waste(d.id, "evicted");
                 TelemetryEvent ev;
                 ev.type = EventType::Evict;
                 ev.page_id = d.id.value;
@@ -1765,13 +1889,13 @@ void Runtime::ensure_vram_headroom(uint64_t need_bytes) {
                 cur->state != PageState::ResidentVram) {
                 continue;
             }
-            evict_vram_to_host(d.id);
+            evict_vram_to_host(d.id, /*respect_pin=*/true);
             const std::optional<PageMetadata> moved = table_.find(d.id);
             if (!moved || moved->state != PageState::ResidentHost) {
                 continue;  // no-op (busy); another worker owns this page
             }
             if (d.target == Tier::Nvme) {
-                evict_host_to_nvme(d.id);
+                evict_host_to_nvme(d.id, /*respect_pin=*/true);
             }
             made_progress = true;
         }
@@ -1802,14 +1926,16 @@ void Runtime::fail_claim_locked(PageId id,
     state_cv_.notify_all();  // wake callers waiting on this page
 }
 
-void Runtime::evict_vram_to_host(PageId id) {
+void Runtime::evict_vram_to_host(PageId id, bool respect_pin) {
     // Claim-atomic: mark in_flight and transition under one lock so two
     // workers can never evict the same page. No-op when the page is busy,
     // freed or no longer VRAM-resident; callers re-decide. The host staging
     // buffer is claimed first (serialized with other host consumers).
+    remove_queued_prefetch(id);
     PageMetadata m;
     const std::optional<PageMetadata> before = table_.find(id);
     if (!before) return;
+    if (respect_pin && before->pinned) return;
     const uint64_t requested_bytes = before->allocation_size;
     void* host_ptr = claim_host_buffer(requested_bytes, id);
     const Tier host_tier = host_.allocation_tier(host_ptr);
@@ -1817,7 +1943,7 @@ void Runtime::evict_vram_to_host(PageId id) {
         std::lock_guard lock(state_mu_);
         const std::optional<PageMetadata> current = table_.find(id);
         if (!current || current->state != PageState::ResidentVram ||
-            current->in_flight) {
+            current->in_flight || (respect_pin && current->pinned)) {
             host_.free(host_ptr, requested_bytes);
             return;
         }
@@ -1853,6 +1979,7 @@ void Runtime::evict_vram_to_host(PageId id) {
     const double us =
         std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
 
+    bool wasted_prefetch = false;
     {
         std::lock_guard lock(state_mu_);
         try {
@@ -1869,8 +1996,10 @@ void Runtime::evict_vram_to_host(PageId id) {
             p.transition(PageState::ResidentHost);
             p.current_tier = host_tier;
         });
+        wasted_prefetch = prefetched_pages_.erase(id.value) != 0;
     }
     state_cv_.notify_all();
+    if (wasted_prefetch) emit_prefetch_waste(id, "evicted");
     record_transfer(EventType::TransferEnd, id, src, dst, bytes, us, "demote", path);
     TelemetryEvent ev;
     ev.type = EventType::Evict;
@@ -1882,10 +2011,11 @@ void Runtime::evict_vram_to_host(PageId id) {
     emit_event(ev);
 }
 
-void Runtime::evict_host_to_nvme(PageId id) {
+void Runtime::evict_host_to_nvme(PageId id, bool respect_pin) {
     // Claim-atomic (see evict_vram_to_host). Extent allocation happens
     // inside the claim so a busy page never gets an extent allocated for
     // it by two workers. No-op when busy, freed or not host-resident.
+    remove_queued_prefetch(id);
     PageMetadata m;
     uint64_t offset = 0;
     bool need_write = false;
@@ -1893,7 +2023,7 @@ void Runtime::evict_host_to_nvme(PageId id) {
         std::lock_guard lock(state_mu_);
         const std::optional<PageMetadata> current = table_.find(id);
         if (!current || current->state != PageState::ResidentHost ||
-            current->in_flight) {
+            current->in_flight || (respect_pin && current->pinned)) {
             return;
         }
         m = *current;
@@ -1937,6 +2067,7 @@ void Runtime::evict_host_to_nvme(PageId id) {
     const double us =
         std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
 
+    bool wasted_prefetch = false;
     {
         std::lock_guard lock(state_mu_);
         try {
@@ -1953,8 +2084,10 @@ void Runtime::evict_host_to_nvme(PageId id) {
             ++p.demotion_count;
             p.transition(PageState::ResidentNvme);
         });
+        wasted_prefetch = prefetched_pages_.erase(id.value) != 0;
     }
     state_cv_.notify_all();
+    if (wasted_prefetch) emit_prefetch_waste(id, "evicted");
     record_transfer(EventType::TransferEnd, id, src, Tier::Nvme, bytes, us,
                     need_write ? "writeback" : "skip_write", path);
     TelemetryEvent ev;
@@ -2130,6 +2263,15 @@ bool Runtime::consume_prefetch_mark(PageId id) {
     return hit;
 }
 
+void Runtime::emit_prefetch_waste(PageId id, const char* reason) {
+    TelemetryEvent ev;
+    ev.type = EventType::PrefetchWaste;
+    ev.page_id = id.value;
+    ev.prefetch_waste = true;
+    ev.reason = reason;
+    emit_event(ev);
+}
+
 void Runtime::record_transfer(EventType type, PageId id, Tier src, Tier dst,
                               uint64_t bytes, double us, const std::string& reason,
                               const std::string& path) {
@@ -2148,7 +2290,8 @@ void Runtime::record_transfer(EventType type, PageId id, Tier src, Tier dst,
     {
         std::lock_guard lock(queue_mu_);
         ev.queue_depth = static_cast<uint32_t>(std::min<std::size_t>(
-            queue_.size(), std::numeric_limits<uint32_t>::max()));
+            demand_queue_.size() + prefetch_queue_.size(),
+            std::numeric_limits<uint32_t>::max()));
     }
     {
         std::lock_guard lock(state_mu_);

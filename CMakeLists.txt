@@ -149,6 +149,7 @@ if(FLASHTIER_HAVE_HIP)
 endif()
 
 add_library(flashtier_core STATIC ${FLASHTIER_CORE_SOURCES})
+target_compile_features(flashtier_core PUBLIC cxx_std_20)
 flashtier_apply_warnings(flashtier_core)
 
 target_include_directories(flashtier_core PUBLIC
@@ -214,6 +215,11 @@ endif()
 add_executable(flashtier src/cli/main.cpp)
 if(MSVC)
   target_sources(flashtier PRIVATE src/cli/flashtier.manifest)
+elseif(MINGW)
+  # The same manifest, linked as a resource.
+  enable_language(RC)
+  target_sources(flashtier PRIVATE src/cli/flashtier.rc)
+  target_include_directories(flashtier PRIVATE src/cli)
 endif()
 flashtier_apply_warnings(flashtier)
 target_compile_definitions(flashtier PRIVATE

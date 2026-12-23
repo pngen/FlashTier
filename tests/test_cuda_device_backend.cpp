@@ -86,6 +86,33 @@ FT_TEST(cuda_backend_tiny_round_trip) {
     backend.close();
 }
 
+FT_TEST(cuda_pattern_fill_is_independent_of_earlier_failed_calls) {
+    CudaBackend backend;
+    if (backend.enumerate_devices().empty()) {
+        std::printf("SKIP: no CUDA device available\n");
+        return;
+    }
+    backend.open(0);
+    const std::size_t bytes = 4096;
+    void* dev = backend.allocate(bytes);
+    DeviceEvent* start = backend.create_event();
+    DeviceEvent* end = backend.create_event();
+    // Neither event was recorded, so the runtime rejects the query and keeps
+    // the error as the last error of this thread.
+    FT_ASSERT_THROWS(backend.event_elapsed_us(start, end), ErrorCode::Cuda);
+
+    backend.fill_device_pattern(dev, bytes, 0xC0FFEE, 7, nullptr);
+    backend.sync_all();
+    std::vector<uint8_t> out(bytes, 0);
+    backend.copy_device_to_host_sync(out.data(), dev, bytes);
+    FT_ASSERT(!verify_pattern(out.data(), bytes, 0xC0FFEE, 7).has_value());
+
+    backend.destroy_event(end);
+    backend.destroy_event(start);
+    backend.free(dev);
+    backend.close();
+}
+
 FT_TEST(cuda_backend_repeated_open_close) {
     CudaBackend backend;
     if (backend.enumerate_devices().empty()) {

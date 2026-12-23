@@ -52,10 +52,12 @@ std::string temp_store_path(const char* tag) {
     const int pid = static_cast<int>(::getpid());
 #endif
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-    return (std::filesystem::temp_directory_path() /
-            (std::string("ft-") + tag + "-store-" + std::to_string(pid) + "-" +
-             std::to_string(tick) + "-" + std::to_string(sequence.fetch_add(1)) + ".bin"))
-        .string();
+    const std::filesystem::path store_path =
+        std::filesystem::temp_directory_path() /
+        (std::string("ft-") + tag + "-store-" + std::to_string(pid) + "-" +
+         std::to_string(tick) + "-" + std::to_string(sequence.fetch_add(1)) + ".bin");
+    const std::u8string encoded = store_path.u8string();
+    return std::string(reinterpret_cast<const char*>(encoded.data()), encoded.size());
 }
 
 class StoreFileCleanup final {
@@ -299,13 +301,13 @@ double gbps(uint64_t bytes, double seconds) {
     return seconds > 0.0 ? static_cast<double>(bytes) / 1e9 / seconds : 0.0;
 }
 
-std::string yes_no_str(bool v) { return v ? "yes" : "no"; }
+[[maybe_unused]] std::string yes_no_str(bool v) { return v ? "yes" : "no"; }
 
 // Bounded local-validation defaults. Multi-gigabyte hardware runs require
 // explicit --working-set / budget flags; defaults never scale with total
 // free RAM or VRAM.
 constexpr uint64_t kBenchVramCap = 1ull << 30;        // 1 GiB
-constexpr uint64_t kBenchUnifiedVramCap = 256ull << 20; // 256 MiB (512 MiB WS)
+[[maybe_unused]] constexpr uint64_t kBenchUnifiedVramCap = 256ull << 20; // 256 MiB (512 MiB WS)
 constexpr uint64_t kBenchHostCap = 512ull << 20;      // 512 MiB
 constexpr uint64_t kBenchNvmeCap = 8ull << 30;        // 8 GiB
 constexpr uint64_t kBenchCpuHostBudget = 128ull << 20;  // CPU-only host budget

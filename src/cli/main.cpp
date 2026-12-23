@@ -287,7 +287,7 @@ int run_verify(const cli::Options& o) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     cli::Options o = cli::parse_args(argc, argv);
 
     if (o.show_version) {
@@ -316,4 +316,15 @@ int main(int argc, char** argv) {
 
     // benchmark
     return flashtier::bench::run_benchmark_command(o);
+}
+
+int main(int argc, char** argv) {
+    const int code = run(argc, argv);
+    // The CUDA driver can end the process on its way out before the C runtime
+    // has written its buffer: the command would succeed without any output.
+    if (std::fflush(stdout) != 0 && code == cli::kExitOk) {
+        std::fprintf(stderr, "flashtier: cannot write the output\n");
+        return cli::kExitError;
+    }
+    return code;
 }

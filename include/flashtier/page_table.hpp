@@ -17,6 +17,8 @@ namespace flashtier {
 // pin state, checksums, and memory accounting.
 class PageTable {
 public:
+    // The first use sets the lock up (MinGW); it must not be a use by two threads.
+    PageTable() { std::lock_guard<std::shared_mutex> first_use(mu_); }
     bool contains(PageId id) const;
     std::vector<PageId> ids() const;
     std::size_t size() const;

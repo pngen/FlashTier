@@ -1,12 +1,24 @@
 #include "test_harness.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "flashtier/config.hpp"
 #include "flashtier/error.hpp"
@@ -582,5 +594,176 @@ FT_TEST(cpu_runtime_shutdown_cancels_queued_demands_without_orphans) {
         FT_ASSERT_EQ(rt.pages_resident_nvme(), 0u);
     }
 }
+
+FT_TEST(subpage_allocation_write_read_verify_does_not_overrun) {
+    Config cfg = test_config();
+    Runtime rt(cfg);
+    rt.start();
+
+    constexpr uint64_t kLogical = 1000;
+    const PageId id = rt.allocate_page(kLogical);
+    std::vector<uint8_t> data(kLogical);
+    fill_pattern(data.data(), data.size(), cfg.seed, id.value);
+    rt.write_page(id, data.data());
+    FT_ASSERT_EQ(rt.page_checksum(id), fnv1a64(data.data(), data.size()));
+
+    rt.demote_to_nvme(id);
+    rt.promote(id);
+    std::vector<uint8_t> out(kLogical, 0);
+    rt.read_page(id, out.data());
+    FT_ASSERT(out == data);
+
+    rt.fill_page(id);
+    rt.verify_page(id);
+    rt.free_page(id);
+    rt.shutdown();
+}
+
+FT_TEST(evict_respects_pin_and_evicts_unpinned_host_pages) {
+    Config cfg = test_config();
+    Runtime rt(cfg);
+    rt.start();
+
+    const PageId pinned = rt.allocate_page(cfg.page_size, SemanticClass::Generic, /*pinned=*/true);
+    const PageId unpinned = rt.allocate_page(cfg.page_size);
+    rt.fill_page(pinned);
+    rt.fill_page(unpinned);
+
+    rt.evict(pinned);
+    FT_ASSERT_EQ(rt.metadata(pinned).state, PageState::ResidentHost);
+    rt.evict(unpinned);
+    FT_ASSERT_EQ(rt.metadata(unpinned).state, PageState::ResidentNvme);
+
+    rt.verify_page(pinned);
+    rt.verify_page(unpinned);
+    rt.free_page(pinned);
+    rt.free_page(unpinned);
+    rt.shutdown();
+}
+
+FT_TEST(allocate_reclaims_cached_nvme_extents_when_nvme_budget_full) {
+    Config cfg = test_config();
+    cfg.host_budget_bytes = 2 * cfg.page_size;
+    cfg.nvme_budget_bytes = 2 * cfg.page_size;
+    Runtime rt(cfg);
+    rt.start();
+
+    const PageId a = rt.allocate_page(cfg.page_size);
+    const PageId b = rt.allocate_page(cfg.page_size);
+    rt.fill_page(a);
+    rt.fill_page(b);
+    rt.demote_to_nvme(a);
+    rt.demote_to_nvme(b);
+    rt.promote(a);
+    rt.promote(b);
+    FT_ASSERT_EQ(rt.nvme_used(), 2 * cfg.page_size);
+
+    const PageId c = rt.allocate_page(cfg.page_size);
+    rt.fill_page(c);
+    rt.verify_page(a);
+    rt.verify_page(b);
+    rt.verify_page(c);
+    rt.free_page(a);
+    rt.free_page(b);
+    rt.free_page(c);
+    rt.shutdown();
+}
+
+FT_TEST(prefetch_eviction_and_free_record_waste_not_hit) {
+    Config cfg = test_config();
+    cfg.queue_depth = 1;
+    cfg.worker_threads = 1;
+    Runtime rt(cfg);
+    rt.start();
+
+    const PageId p1 = rt.allocate_page(cfg.page_size);
+    const PageId p2 = rt.allocate_page(cfg.page_size);
+    rt.fill_page(p1);
+    rt.fill_page(p2);
+    rt.demote_to_nvme(p1);
+    rt.demote_to_nvme(p2);
+
+    const auto before = rt.aggregates();
+    rt.prefetch({p1});
+    for (int i = 0; i < 100 && rt.metadata(p1).state != PageState::ResidentHost; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    FT_ASSERT_EQ(rt.metadata(p1).state, PageState::ResidentHost);
+    rt.evict(p1);
+    std::vector<uint8_t> out(cfg.page_size);
+    rt.read_page(p1, out.data());
+
+    rt.prefetch({p2});
+    for (int i = 0; i < 100 && rt.metadata(p2).state != PageState::ResidentHost; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    FT_ASSERT_EQ(rt.metadata(p2).state, PageState::ResidentHost);
+    rt.free_page(p2);
+
+    const auto after = rt.aggregates();
+    FT_ASSERT_EQ(after.prefetch_waste, before.prefetch_waste + 2);
+    FT_ASSERT_EQ(after.prefetch_hits, before.prefetch_hits);
+    rt.free_page(p1);
+    rt.shutdown();
+}
+
+FT_TEST(explicit_subpage_and_oversized_budgets_are_rejected) {
+    Config sub_host = test_config();
+    sub_host.host_budget_bytes = sub_host.page_size / 2;
+    Runtime rt1(sub_host);
+    FT_ASSERT_THROWS(rt1.start(), ErrorCode::Budget);
+
+    Config huge_host = test_config();
+    huge_host.host_budget_bytes = std::numeric_limits<uint64_t>::max();
+    Runtime rt2(huge_host);
+    FT_ASSERT_THROWS(rt2.start(), ErrorCode::Budget);
+
+    Config huge_nvme = test_config();
+    huge_nvme.nvme_budget_bytes = std::numeric_limits<uint64_t>::max();
+    Runtime rt3(huge_nvme);
+    FT_ASSERT_THROWS(rt3.start(), ErrorCode::Budget);
+}
+
+#if defined(_WIN32)
+FT_TEST(utf8_output_dir_and_jsonl_path_open_on_windows) {
+    const std::filesystem::path base = std::filesystem::temp_directory_path();
+    const std::filesystem::path dir =
+        base / (L"flashtier-out-\u00fc\u4fdd-" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    const std::u8string dir_u8 = dir.u8string();
+    const std::string dir_str(reinterpret_cast<const char*>(dir_u8.data()), dir_u8.size());
+    const std::filesystem::path jsonl = dir / L"ev\u00fc-\u4fdd.jsonl";
+    const std::u8string jsonl_u8 = jsonl.u8string();
+    const std::string jsonl_str(reinterpret_cast<const char*>(jsonl_u8.data()), jsonl_u8.size());
+    const std::filesystem::path store = dir / L"st\u00fc-\u4fdd.bin";
+    const std::u8string store_u8 = store.u8string();
+    const std::string store_str(reinterpret_cast<const char*>(store_u8.data()), store_u8.size());
+
+    Config cfg = test_config();
+    cfg.output_dir = dir_str;
+    cfg.jsonl_path = jsonl_str;
+    cfg.nvme_path = store_str;
+
+    bool ok = false;
+    try {
+        Runtime rt(cfg);
+        rt.start();
+        const PageId id = rt.allocate_page(cfg.page_size);
+        rt.fill_page(id);
+        rt.demote_to_nvme(id);
+        rt.verify_page(id);
+        rt.free_page(id);
+        rt.shutdown();
+        ok = std::filesystem::exists(jsonl) && std::filesystem::file_size(jsonl) > 0;
+    } catch (...) {
+        ok = false;
+    }
+    std::filesystem::remove_all(dir, ec);
+    FT_ASSERT(ok);
+}
+#endif
 
 int main() { return ft_test::run_all("test_runtime"); }

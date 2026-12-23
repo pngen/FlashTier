@@ -128,8 +128,8 @@ private:
     // the page for free_page() or shutdown() to retry.
     void fail_claim_locked(PageId id,
                            const std::function<void(PageMetadata&)>& cleanup);
-    void evict_vram_to_host(PageId id);
-    void evict_host_to_nvme(PageId id);
+    void evict_vram_to_host(PageId id, bool respect_pin = false);
+    void evict_host_to_nvme(PageId id, bool respect_pin = false);
     void load_nvme_to_host(PageId id);
     void promote_host_to_vram(PageId id);
     void load_page(PageId id, Tier target);  // demand or prefetch entry
@@ -140,6 +140,7 @@ private:
     PageMetadata wait_settled(PageId id);
     void mark_prefetched(PageId id);
     bool consume_prefetch_mark(PageId id);
+    void emit_prefetch_waste(PageId id, const char* reason);
     void remove_queued_prefetch(PageId id);
     void record_transfer(EventType type, PageId id, Tier src, Tier dst,
                          uint64_t bytes, double us, const std::string& reason,
@@ -196,9 +197,11 @@ private:
         Kind kind = Kind::Demand;
         PageId page;
         Tier target = Tier::Vram;
+        bool promoted_from_prefetch = false;
         std::shared_ptr<void> completion;  // shared_ptr<promise<void>> marker
     };
-    std::deque<Request> queue_;
+    std::deque<Request> demand_queue_;
+    std::deque<Request> prefetch_queue_;
     // Guarded by queue_mu_; covers both queued and currently executing
     // prefetches so duplicate submission cannot race a worker pop.
     std::unordered_set<uint64_t> pending_prefetches_;

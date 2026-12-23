@@ -326,4 +326,94 @@ FT_TEST(unwritable_telemetry_is_reported_and_does_not_end_the_process) {
     FT_ASSERT(failures > 0);
 }
 
+FT_TEST(explicit_unusable_vram_budget_is_rejected) {
+    register_mock();
+    Config tiny = device_config(1);
+    tiny.vram_budget_bytes = kPage / 2;
+    Runtime rt1(tiny);
+    FT_ASSERT_THROWS(rt1.start(), ErrorCode::Budget);
+
+    Config reserve_zero = device_config(1);
+    reserve_zero.vram_reserve_margin = 0.25;
+    Runtime rt2(reserve_zero);
+    FT_ASSERT_THROWS(rt2.start(), ErrorCode::Budget);
+
+    Config over_free = device_config(1);
+    over_free.vram_budget_bytes = 64ull * 1024 * 1024 + kPage;
+    Runtime rt3(over_free);
+    FT_ASSERT_THROWS(rt3.start(), ErrorCode::Budget);
+}
+
+FT_TEST(concurrent_pin_during_vram_eviction_never_evicts_pinned_page) {
+    const auto hooks = register_mock();
+    Runtime rt(device_config(2));
+    rt.start();
+    const PageId big = rt.allocate_page(2 * kPage);
+    rt.fill_page(big);
+    rt.demote_to_host(big);
+    const PageId first = rt.allocate_page(kPage);
+    rt.fill_page(first);
+    const PageId second = rt.allocate_page(kPage);
+    rt.fill_page(second);
+
+    std::atomic<bool> once{true};
+    hooks->before_device_to_host = [&] {
+        if (once.exchange(false)) rt.pin(second, true);
+    };
+    const std::string promoted = outcome([&] { rt.promote(big); });
+    const PageState second_state = rt.metadata(second).state;
+    rt.pin(second, false);
+    rt.shutdown();
+
+    FT_ASSERT_EQ(promoted, std::string(error_code_name(ErrorCode::Budget)));
+    FT_ASSERT_EQ(second_state, PageState::ResidentVram);
+}
+
+FT_TEST(demand_bypasses_full_prefetch_queue) {
+    const auto hooks = register_mock();
+    Config cfg = device_config(4);
+    cfg.queue_depth = 1;
+    cfg.worker_threads = 1;
+    cfg.prefetch_depth = 4;
+    Runtime rt(cfg);
+    rt.start();
+
+    const PageId blocker = rt.allocate_page(kPage);
+    const PageId pf1 = rt.allocate_page(kPage);
+    const PageId pf2 = rt.allocate_page(kPage);
+    const PageId demand = rt.allocate_page(kPage);
+    for (PageId id : {blocker, pf1, pf2, demand}) {
+        rt.fill_page(id);
+        rt.demote_to_nvme(id);
+    }
+
+    Gate gate;
+    std::atomic<int> seen{0};
+    std::atomic<bool> demand_ran_before_prefetch{false};
+    hooks->before_host_to_device = [&] {
+        const int idx = seen.fetch_add(1);
+        if (idx == 0) {
+            gate.arrive_and_wait();
+        } else if (idx == 1) {
+            demand_ran_before_prefetch.store(
+                rt.metadata(demand).state == PageState::LoadingToVram);
+        }
+    };
+    // Queue blocker first (worker picks it up and blocks in H2D), then fill prefetch queue.
+    rt.prefetch({blocker});
+    gate.await_arrival();
+    rt.prefetch({pf1, pf2});
+
+    // Demand must be admitted and dispatched before the queued prefetches.
+    auto demand_future = std::async(std::launch::async, [&] {
+        return outcome([&] { rt.promote(demand); });
+    });
+    std::this_thread::sleep_for(100ms);
+    gate.open();
+    const std::string demand_res = demand_future.get();
+    rt.shutdown();
+    FT_ASSERT_EQ(demand_res, std::string());
+    FT_ASSERT(demand_ran_before_prefetch.load());
+}
+
 int main() { return ft_test::run_all("runtime_concurrency"); }

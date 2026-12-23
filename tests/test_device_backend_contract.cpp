@@ -246,6 +246,29 @@ FT_TEST(system_probe_resolves_default_and_planned_store_volumes) {
     FT_ASSERT(planned_path.disk_free_bytes > 0);
 }
 
+#if defined(_WIN32)
+FT_TEST(system_probe_resolves_utf8_nvme_directory) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        L"flashtier-probe-\u00fc\u4fdd";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path file = dir / L"store-\u00fc\u4fdd.bin";
+    const std::u8string u8 = file.u8string();
+    const std::string utf8_path(reinterpret_cast<const char*>(u8.data()), u8.size());
+    const SystemInfo info = probe_system(0, utf8_path);
+    std::filesystem::remove_all(dir, ec);
+    FT_ASSERT(info.disk_total_bytes > 0);
+    FT_ASSERT(info.disk_free_bytes > 0);
+
+    // Invalid UTF-8 must not silently fall back to probing the current directory.
+    const std::string invalid_utf8 = std::string("\xC3(", 2);
+    const SystemInfo bad = probe_system(0, invalid_utf8);
+    FT_ASSERT_EQ(bad.disk_total_bytes, uint64_t{0});
+    FT_ASSERT_EQ(bad.disk_free_bytes, uint64_t{0});
+}
+#endif
+
 #if FLASHTIER_HAVE_LEVEL_ZERO
 
 FT_TEST(level_zero_backend_fails_closed_without_loader_calls) {

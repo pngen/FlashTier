@@ -224,6 +224,24 @@ FT_TEST(store_rejects_truncated_payload_without_healing_file) {
     NvmeBackend::destroy_file(path);
 }
 
+FT_TEST(store_rejects_empty_existing_file_as_corrupt) {
+    const std::string path = temp_store_path();
+    NvmeBackend::destroy_file(path);
+    {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        FT_ASSERT(f != nullptr);
+        FT_ASSERT(std::fclose(f) == 0);
+    }
+    {
+        NvmeBackend b;
+        FT_ASSERT_THROWS(b.open(path, 8 * kPageSize, kPageSize),
+                         ErrorCode::StoreCorrupt);
+        FT_ASSERT(!b.is_open());
+    }
+    FT_ASSERT_EQ(std::filesystem::file_size(path), uintmax_t{0});
+    NvmeBackend::destroy_file(path);
+}
+
 FT_TEST(store_rejects_unrepresentable_or_overlapping_geometry) {
     const std::string path = temp_store_path();
     NvmeBackend::destroy_file(path);

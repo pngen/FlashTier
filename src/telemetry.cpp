@@ -3,11 +3,23 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <sstream>
 
 #include "flashtier/error.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace flashtier {
 
@@ -175,6 +187,34 @@ std::string telemetry_event_to_jsonl(const TelemetryEvent& ev) {
 
 namespace {
 
+std::filesystem::path utf8_to_path(const std::string& path) {
+#if defined(_WIN32)
+    if (path.find('\0') != std::string::npos ||
+        path.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "telemetry path is invalid UTF-8 or too long", path);
+    }
+    const int input_size = static_cast<int>(path.size());
+    const int wide_size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                               path.data(), input_size,
+                                               nullptr, 0);
+    if (wide_size <= 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "telemetry path is not valid UTF-8", path);
+    }
+    std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            path.data(), input_size,
+                            wide.data(), wide_size) != wide_size) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "telemetry path could not be converted from UTF-8", path);
+    }
+    return std::filesystem::path(wide);
+#else
+    return std::filesystem::path(path);
+#endif
+}
+
 std::string human_line(const TelemetryEvent& ev) {
     std::ostringstream os;
     os << "[" << ev.sequence << "] " << event_type_name(ev.type);
@@ -202,13 +242,13 @@ TelemetrySink::TelemetrySink(std::string human_path, std::string jsonl_path, boo
     std::unique_ptr<std::ofstream> human;
     std::unique_ptr<std::ofstream> jsonl;
     if (!human_path_.empty()) {
-        human = std::make_unique<std::ofstream>(human_path_);
+        human = std::make_unique<std::ofstream>(utf8_to_path(human_path_));
         if (!human->is_open()) {
             throw Error(ErrorCode::Io, "cannot open human telemetry file", human_path_);
         }
     }
     if (!jsonl_path_.empty()) {
-        jsonl = std::make_unique<std::ofstream>(jsonl_path_);
+        jsonl = std::make_unique<std::ofstream>(utf8_to_path(jsonl_path_));
         if (!jsonl->is_open()) {
             throw Error(ErrorCode::Io, "cannot open JSONL telemetry file", jsonl_path_);
         }

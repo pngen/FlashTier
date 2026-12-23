@@ -1,6 +1,7 @@
 #include "flashtier/page_table.hpp"
 
 #include <algorithm>
+#include <mutex>
 
 #include "flashtier/error.hpp"
 

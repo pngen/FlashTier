@@ -950,6 +950,9 @@ void CudaBackend::fill_device_pattern(void* device_ptr, std::size_t bytes,
         }
         handle = stream != nullptr ? static_cast<CudaStream*>(stream)->handle : 0;
     }
+    // A launch reports only through the thread's last error; drop the one an
+    // earlier failed call left there, so it is not taken for this launch.
+    (void)cudaGetLastError();
     fill_pattern_kernel<<<blocks, threads, 0, handle>>>(
         static_cast<unsigned char*>(device_ptr), bytes, seed, page_id);
     impl_->check(cudaGetLastError(), "fill_pattern_kernel launch");
