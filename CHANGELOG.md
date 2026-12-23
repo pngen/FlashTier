@@ -6,6 +6,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The CUDA backend builds with CUDA toolkit 13, where the managed-memory
+  prefetch and advice calls take a memory location instead of a device index.
+- A page request that needs device memory held by pages in transfer waits for
+  them instead of failing with a budget error.
+- A page freed by its owner while it was a planned eviction victim no longer
+  fails the unrelated request that planned the eviction.
+- A transfer whose cleanup also fails leaves the page in the error state;
+  before, the page stayed busy and every later access waited forever.
+- A telemetry file that cannot be written is reported as an I/O error; before,
+  a worker thread could end the process.
+- Concurrent allocations fall through to the next tier when another
+  allocation takes the last room of the planned one.
+- Store paths outside ASCII work on Windows, on the command line and below a
+  non-ASCII temporary directory.
+- The store file is removed at shutdown even if another program has it open
+  for a moment.
+
 ## [0.1.0] - 2026-08-05
 
 ### Added

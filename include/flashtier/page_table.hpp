@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -32,6 +33,8 @@ public:
 
     // Copy of the metadata without a callback (convenience; snapshot).
     PageMetadata copy_of(PageId id) const;
+    // Same snapshot, or nullopt when the page is not in the table.
+    std::optional<PageMetadata> find(PageId id) const;
 
     void for_each(const std::function<void(PageMetadata&)>& fn);
     void for_each(const std::function<void(const PageMetadata&)>& fn) const;

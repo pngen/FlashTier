@@ -27,6 +27,7 @@ ft_add_test(test_integrity)
 ft_add_test(test_telemetry)
 ft_add_test(test_nvme_backend)
 ft_add_test(test_runtime)
+ft_add_test(test_runtime_concurrency)
 ft_add_test(test_no_cuda)
 
 # Generic device-backend conformance (mock + CPU emulation) runs everywhere.
@@ -40,6 +41,13 @@ endif()
 flashtier_apply_warnings(test_device_backend_contract)
 add_test(NAME test_device_backend_contract COMMAND test_device_backend_contract)
 set_tests_properties(test_device_backend_contract PROPERTIES TIMEOUT 600)
+
+# A store path outside ASCII reaches the store through the command line.
+add_test(NAME cli_utf8_store_path
+  COMMAND flashtier verify --no-cuda --page-size 64KiB --working-set 256KiB
+          --host-budget 1MiB --nvme-budget 4MiB
+          --nvme-path "${CMAKE_CURRENT_BINARY_DIR}/störe-保存.bin"
+          --output "${CMAKE_CURRENT_BINARY_DIR}")
 
 if(FLASHTIER_HAVE_CUDA)
   # CUDA backend conformance + allocation/round-trip (needs a GPU).

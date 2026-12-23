@@ -18,6 +18,7 @@
 #include <limits>
 #include <cuda_runtime.h>
 
+#include "cuda_compat.hpp"
 #include "flashtier/error.hpp"
 #include "flashtier/integrity.hpp"
 
@@ -108,10 +109,10 @@ UmResult run_unified_memory_benchmark(int device_id, uint64_t working_set_bytes,
         // Best-effort driver hints; failures are recorded, not fatal. Some
         // WDDM drivers reject these APIs even when managedMemory is set.
         out.advice_used =
-            cudaMemAdvise(ptr, working_set_bytes,
-                          cudaMemAdviseSetPreferredLocation, device_id) == cudaSuccess;
+            cuda_compat::prefer_device(ptr, working_set_bytes, device_id) == cudaSuccess;
         out.prefetch_used =
-            cudaMemPrefetchAsync(ptr, working_set_bytes, device_id) == cudaSuccess;
+            cuda_compat::prefetch_to_device(ptr, working_set_bytes, device_id) ==
+            cudaSuccess;
         cudaGetLastError();  // clear stale error state from failed hints
 
         // A successful prefetch is asynchronous. Complete it before the CPU
@@ -134,7 +135,7 @@ UmResult run_unified_memory_benchmark(int device_id, uint64_t working_set_bytes,
                 // the caller-controlled distance before forming the index.
                 if (out.prefetch_used && prefetch_distance < page_count - p) {
                     const uint64_t ahead = p + prefetch_distance;
-                    const cudaError_t hint = cudaMemPrefetchAsync(
+                    const cudaError_t hint = cuda_compat::prefetch_to_device(
                         static_cast<char*>(ptr) + ahead * page_size,
                         page_size, device_id);
                     if (hint != cudaSuccess) {

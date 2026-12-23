@@ -72,6 +72,13 @@ PageMetadata PageTable::copy_of(PageId id) const {
     return it->second;
 }
 
+std::optional<PageMetadata> PageTable::find(PageId id) const {
+    std::shared_lock lock(mu_);
+    const auto it = pages_.find(id.value);
+    if (it == pages_.end()) return std::nullopt;
+    return it->second;
+}
+
 void PageTable::for_each(const std::function<void(PageMetadata&)>& fn) {
     std::unique_lock lock(mu_);
     for (auto& [k, v] : pages_) {

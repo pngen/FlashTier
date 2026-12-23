@@ -76,6 +76,16 @@ void wait_for_store_io(const AsyncOpPtr& op, uint64_t expected_bytes,
     }
 }
 
+// Store paths are UTF-8 on every platform (see NvmeBackend).
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+// Bound on re-planning an allocation whose tier filled up between the plan
+// and the reservation.
+constexpr int kPlacementAttempts = 64;
+
 }  // namespace
 
 Runtime::Runtime(const Config& cfg)
@@ -247,18 +257,19 @@ void Runtime::start() {
     const bool auto_store_path = cfg_.nvme_path.empty();
     if (auto_store_path) {
         std::error_code ec;
-        store_path = (std::filesystem::temp_directory_path(ec) /
-                      ("flashtier-store-" + std::to_string(process_id()) + "-" +
-                       std::to_string(instance_id_) + ".bin"))
-                         .string();
+        const std::filesystem::path temp_dir = std::filesystem::temp_directory_path(ec);
         if (ec) {
             throw Error(ErrorCode::Io, "cannot resolve temporary directory", ec.message());
         }
+        const std::filesystem::path store_file =
+            temp_dir / ("flashtier-store-" + std::to_string(process_id()) + "-" +
+                        std::to_string(instance_id_) + ".bin");
+        store_path = path_to_utf8(store_file);
         // Auto-generated temp stores are ephemeral: a leftover from an
         // interrupted run (or a failed deletion) with an incompatible
         // geometry must not block this run. User-specified --nvme-path
         // stores keep strict header validation below.
-        if (!cfg_.retain_store && std::filesystem::exists(store_path) &&
+        if (!cfg_.retain_store && std::filesystem::exists(store_file) &&
             !store_header_valid(store_path, cfg_.page_size, nvme_limit)) {
             NvmeBackend::destroy_file(store_path);
         }
@@ -338,6 +349,11 @@ void Runtime::shutdown() {
         }
     }
     queue_cv_.notify_all();
+    {
+        // A page waiter reads the stop flag under state_mu_ and then sleeps;
+        // passing through the lock keeps this wake-up from falling in between.
+        std::lock_guard lock(state_mu_);
+    }
     state_cv_.notify_all();
     std::exception_ptr cancellation_error;
     if (nvme_ && store_opened_) {
@@ -383,6 +399,9 @@ void Runtime::shutdown_locked() {
         }
     }
     queue_cv_.notify_all();
+    {
+        std::lock_guard lock(state_mu_);
+    }
     state_cv_.notify_all();
     if (nvme_ && store_opened_) {
         try {
@@ -568,15 +587,6 @@ PageId Runtime::allocate_page(uint64_t logical_bytes, SemanticClass cls,
         next_page_id_.store(next + 1, std::memory_order_relaxed);
     }
 
-    Tier tier;
-    {
-        std::lock_guard lock(state_mu_);
-        planner_->set_budgets(Planner::Budgets{
-            vram_budget_.limit(), vram_budget_.reserve_bytes(), vram_budget_.used(),
-            host_.limit(), host_.used(), nvme_budget_.limit(), nvme_budget_.used()});
-        tier = planner_->choose_allocation_tier(alloc_size, cfg_.use_pageable_fallback);
-    }
-
     PageMetadata meta;
     meta.id = id;
     meta.logical_size = logical_bytes;
@@ -586,50 +596,46 @@ PageId Runtime::allocate_page(uint64_t logical_bytes, SemanticClass cls,
     meta.execution_order_hint = execution_order_hint;
     meta.reuse_distance_estimate = reuse_distance_estimate;
 
-    switch (tier) {
-        case Tier::Vram: {
-            // Planned eviction before allocation: never a blind device
-            // allocation after budget exhaustion.
-            ensure_vram_headroom(alloc_size);
-            bool reserved = false;
-            {
-                std::lock_guard lock(state_mu_);
-                reserved = vram_budget_.try_reserve(alloc_size);
-            }
-            if (!reserved) {
-                throw Error(ErrorCode::Budget,
-                            "VRAM budget could not be reserved after planned eviction",
-                            id.to_string());
-            }
-            void* ptr = nullptr;
-            try {
-                ptr = device_alloc(alloc_size);
-            } catch (...) {
-                vram_budget_.release(alloc_size);
-                throw;
-            }
-            {
+    // Another allocation can take the planned room before it is reserved
+    // here; the next plan then picks the best tier that still has room.
+    Tier tier = Tier::None;
+    for (int attempt = 0; tier == Tier::None; ++attempt) {
+        if (attempt == kPlacementAttempts) {
+            throw Error(ErrorCode::Budget,
+                        "allocation lost its planned tier to concurrent allocations",
+                        id.to_string());
+        }
+        Tier planned;
+        {
+            std::lock_guard lock(state_mu_);
+            planner_->set_budgets(Planner::Budgets{
+                vram_budget_.limit(), vram_budget_.reserve_bytes(), vram_budget_.used(),
+                host_.limit(), host_.used(), nvme_budget_.limit(), nvme_budget_.used()});
+            planned = planner_->choose_allocation_tier(alloc_size, cfg_.use_pageable_fallback);
+        }
+        switch (planned) {
+            case Tier::Vram: {
+                if (!vram_budget_.try_reserve(alloc_size)) continue;
+                void* ptr = nullptr;
+                try {
+                    ptr = device_alloc(alloc_size);
+                } catch (...) {
+                    vram_budget_.release(alloc_size);
+                    throw;
+                }
                 std::lock_guard lock(state_mu_);
                 meta.vram_ptr = ptr;
                 table_.insert(meta);
                 table_.with(id, [&](PageMetadata& m) { m.transition(PageState::ResidentVram); });
+                tier = Tier::Vram;
+                break;
             }
-            break;
-        }
-        case Tier::HostPinned:
-        case Tier::HostPageable: {
-            void* ptr = nullptr;
-            {
+            case Tier::HostPinned:
+            case Tier::HostPageable: {
                 std::lock_guard lock(state_mu_);
-                ptr = host_.allocate(
+                void* ptr = host_.allocate(
                     alloc_size, cfg_.use_pageable_fallback || device_ == nullptr);
-            }
-            if (ptr == nullptr) {
-                throw Error(ErrorCode::Budget, "host budget could not be reserved",
-                            id.to_string());
-            }
-            {
-                std::lock_guard lock(state_mu_);
+                if (ptr == nullptr) continue;
                 meta.host_ptr = ptr;
                 table_.insert(meta);
                 tier = host_.allocation_tier(ptr);
@@ -637,13 +643,11 @@ PageId Runtime::allocate_page(uint64_t logical_bytes, SemanticClass cls,
                     m.transition(PageState::ResidentHost);
                     m.current_tier = tier;
                 });
+                break;
             }
-            break;
-        }
-        case Tier::Nvme: {
-            uint64_t offset = 0;
-            {
+            case Tier::Nvme: {
                 std::lock_guard lock(state_mu_);
+                uint64_t offset = 0;
                 if (!reserve_nvme_range_locked(extent_count, alloc_size, offset, id)) {
                     throw Error(ErrorCode::Budget, "NVMe store full", id.to_string());
                 }
@@ -651,11 +655,12 @@ PageId Runtime::allocate_page(uint64_t logical_bytes, SemanticClass cls,
                 meta.has_nvme_copy = false;
                 table_.insert(meta);
                 table_.with(id, [&](PageMetadata& m) { m.transition(PageState::ResidentNvme); });
+                tier = Tier::Nvme;
+                break;
             }
-            break;
+            default:
+                throw Error(ErrorCode::Internal, "unexpected allocation tier");
         }
-        default:
-            throw Error(ErrorCode::Internal, "unexpected allocation tier");
     }
 
     TelemetryEvent ev;
@@ -1415,7 +1420,9 @@ void Runtime::submit_demand(PageId id, Tier target) {
         }
         queue_.push_back(Request{Request::Kind::Demand, id, target, promise});
     }
-    queue_cv_.notify_one();
+    // Workers and blocked producers share this condition variable: waking a
+    // single waiter could pick a producer and leave the request unserved.
+    queue_cv_.notify_all();
     promise->get_future().get();  // rethrows worker errors
 }
 
@@ -1451,7 +1458,7 @@ void Runtime::submit_prefetch(PageId id, Tier target) {
             }
         }
     }
-    queue_cv_.notify_one();
+    if (queued) queue_cv_.notify_all();
     if (duplicate) return;
     if (!queued) {
         TelemetryEvent ev;
@@ -1606,12 +1613,10 @@ void* Runtime::claim_host_buffer(uint64_t bytes, PageId for_page) {
                 const std::vector<PageId> ordered = policy_->rank_victims(candidates);
                 for (PageId victim : ordered) {
                     evict_host_to_nvme(victim);  // claim-atomic; no-op if busy
-                    PageState st;
-                    {
-                        std::lock_guard lock(state_mu_);
-                        st = table_.copy_of(victim).state;
-                    }
-                    if (st == PageState::ResidentNvme) {
+                    // A victim freed by its owner meanwhile gave its host
+                    // memory back as well.
+                    const std::optional<PageMetadata> now = table_.find(victim);
+                    if (!now || now->state == PageState::ResidentNvme) {
                         evicted = true;
                         break;
                     }
@@ -1679,30 +1684,39 @@ void Runtime::ensure_vram_headroom(uint64_t need_bytes) {
             if (vram_budget_.headroom() >= need_bytes) return;
         }
 
-        std::vector<PageMetadata> candidates;
-        uint64_t host_free = 0;
+        std::vector<Planner::EvictionDecision> decisions;
         {
-            std::lock_guard lock(state_mu_);
-            host_free = host_.headroom();
+            std::unique_lock lock(state_mu_);
+            std::vector<PageMetadata> candidates;
+            uint64_t settled_bytes = 0;
             table_.for_each([&](const PageMetadata& p) {
+                if (p.vram_ptr != nullptr && !p.in_flight) {
+                    settled_bytes += p.allocation_size;
+                }
                 if (p.state == PageState::ResidentVram && !p.pinned && !p.in_flight) {
                     candidates.push_back(p);
                 }
             });
+            planner_->set_budgets(Planner::Budgets{
+                vram_budget_.limit(), vram_budget_.reserve_bytes(), vram_budget_.used(),
+                host_.limit(), host_.used(), nvme_budget_.limit(), nvme_budget_.used()});
+            // Device memory charged to no settled page belongs to a page that
+            // is being moved, allocated or released right now.
+            const bool transfers_in_progress = vram_budget_.used() > settled_bytes;
+            try {
+                // plan_evictions accepts the total required headroom and accounts
+                // for current headroom itself. Passing only the shortfall can make
+                // it return no victims and leave this loop waiting forever.
+                decisions = planner_->plan_evictions(need_bytes, candidates, *policy_,
+                                                     host_.headroom());
+            } catch (const Error& e) {
+                if (e.code() != ErrorCode::Budget || !transfers_in_progress) throw;
+                // The missing victims are busy, not absent: wait until they
+                // settle and plan again.
+                state_cv_.wait_for(lock, std::chrono::milliseconds(25));
+                continue;
+            }
         }
-
-        Planner::Budgets budgets{
-            vram_budget_.limit(), vram_budget_.reserve_bytes(), vram_budget_.used(),
-            host_.limit(), host_.used(), nvme_budget_.limit(), nvme_budget_.used()};
-        std::vector<Planner::EvictionDecision> decisions;
-        {
-            std::lock_guard lock(state_mu_);
-            planner_->set_budgets(budgets);
-        }
-        // plan_evictions accepts the total required headroom and accounts
-        // for current headroom itself. Passing only the shortfall can make
-        // it return no victims and leave this loop waiting forever.
-        decisions = planner_->plan_evictions(need_bytes, candidates, *policy_, host_free);
 
         bool made_progress = false;
         for (const auto& d : decisions) {
@@ -1713,7 +1727,12 @@ void Runtime::ensure_vram_headroom(uint64_t need_bytes) {
             bool dropped = false;
             {
                 std::lock_guard lock(state_mu_);
-                const PageMetadata cur = table_.copy_of(d.id);
+                const std::optional<PageMetadata> found = table_.find(d.id);
+                if (!found) {  // freed by its owner since the plan
+                    made_progress = true;
+                    continue;
+                }
+                const PageMetadata& cur = *found;
                 if (cur.pinned || cur.in_flight) continue;
                 if (d.target == Tier::Nvme && !cur.dirty && cur.has_nvme_copy &&
                     cur.state == PageState::ResidentVram) {
@@ -1741,17 +1760,14 @@ void Runtime::ensure_vram_headroom(uint64_t need_bytes) {
                 continue;
             }
             // Demotion path: claim-atomic steps; busy victims are skipped.
-            const PageMetadata cur = table_.copy_of(d.id);
-            if (cur.pinned || cur.in_flight || cur.state != PageState::ResidentVram) {
+            const std::optional<PageMetadata> cur = table_.find(d.id);
+            if (!cur || cur->pinned || cur->in_flight ||
+                cur->state != PageState::ResidentVram) {
                 continue;
             }
             evict_vram_to_host(d.id);
-            PageState st;
-            {
-                std::lock_guard lock(state_mu_);
-                st = table_.copy_of(d.id).state;
-            }
-            if (st != PageState::ResidentHost) {
+            const std::optional<PageMetadata> moved = table_.find(d.id);
+            if (!moved || moved->state != PageState::ResidentHost) {
                 continue;  // no-op (busy); another worker owns this page
             }
             if (d.target == Tier::Nvme) {
@@ -1771,22 +1787,41 @@ void Runtime::ensure_vram_headroom(uint64_t need_bytes) {
                 "need " + std::to_string(need_bytes) + " bytes");
 }
 
+void Runtime::fail_claim_locked(PageId id,
+                                const std::function<void(PageMetadata&)>& cleanup) {
+    table_.with(id, [&](PageMetadata& p) {
+        try {
+            cleanup(p);
+        } catch (...) {
+            // The handle stays recorded in the page. The transfer's own error
+            // is the one reported to the caller.
+        }
+        p.in_flight = false;
+        p.transition(PageState::Error);
+    });
+    state_cv_.notify_all();  // wake callers waiting on this page
+}
+
 void Runtime::evict_vram_to_host(PageId id) {
     // Claim-atomic: mark in_flight and transition under one lock so two
-    // workers can never evict the same page. No-op when the page is busy
-    // or no longer VRAM-resident; callers re-decide. The host staging
+    // workers can never evict the same page. No-op when the page is busy,
+    // freed or no longer VRAM-resident; callers re-decide. The host staging
     // buffer is claimed first (serialized with other host consumers).
     PageMetadata m;
-    const uint64_t requested_bytes = table_.copy_of(id).allocation_size;
+    const std::optional<PageMetadata> before = table_.find(id);
+    if (!before) return;
+    const uint64_t requested_bytes = before->allocation_size;
     void* host_ptr = claim_host_buffer(requested_bytes, id);
     const Tier host_tier = host_.allocation_tier(host_ptr);
     try {
         std::lock_guard lock(state_mu_);
-        m = table_.copy_of(id);
-        if (m.state != PageState::ResidentVram || m.in_flight) {
+        const std::optional<PageMetadata> current = table_.find(id);
+        if (!current || current->state != PageState::ResidentVram ||
+            current->in_flight) {
             host_.free(host_ptr, requested_bytes);
             return;
         }
+        m = *current;
         table_.with(id, [&](PageMetadata& p) {
             p.host_ptr = host_ptr;
             p.in_flight = true;
@@ -1809,13 +1844,10 @@ void Runtime::evict_vram_to_host(PageId id) {
         device_copy_d2h(host_ptr, m.vram_ptr, bytes);
     } catch (...) {
         std::lock_guard lock(state_mu_);
-        host_.free(host_ptr, bytes);
-        table_.with(id, [&](PageMetadata& p) {
+        fail_claim_locked(id, [&](PageMetadata& p) {
+            host_.free(host_ptr, bytes);
             p.host_ptr = nullptr;
-            p.in_flight = false;
-            p.transition(PageState::Error);
         });
-        state_cv_.notify_all();  // wake callers waiting on this page
         throw;
     }
     const double us =
@@ -1823,7 +1855,12 @@ void Runtime::evict_vram_to_host(PageId id) {
 
     {
         std::lock_guard lock(state_mu_);
-        device_free(m.vram_ptr);
+        try {
+            device_free(m.vram_ptr);
+        } catch (...) {
+            fail_claim_locked(id, [](PageMetadata&) {});
+            throw;
+        }
         vram_budget_.release(bytes);
         table_.with(id, [&](PageMetadata& p) {
             p.vram_ptr = nullptr;
@@ -1848,14 +1885,18 @@ void Runtime::evict_vram_to_host(PageId id) {
 void Runtime::evict_host_to_nvme(PageId id) {
     // Claim-atomic (see evict_vram_to_host). Extent allocation happens
     // inside the claim so a busy page never gets an extent allocated for
-    // it by two workers. No-op when busy or not host-resident.
+    // it by two workers. No-op when busy, freed or not host-resident.
     PageMetadata m;
     uint64_t offset = 0;
     bool need_write = false;
     {
         std::lock_guard lock(state_mu_);
-        m = table_.copy_of(id);
-        if (m.state != PageState::ResidentHost || m.in_flight) return;
+        const std::optional<PageMetadata> current = table_.find(id);
+        if (!current || current->state != PageState::ResidentHost ||
+            current->in_flight) {
+            return;
+        }
+        m = *current;
 
         need_write = m.dirty || !m.has_nvme_copy;
         offset = m.nvme_offset;
@@ -1890,11 +1931,7 @@ void Runtime::evict_host_to_nvme(PageId id) {
         }
     } catch (...) {
         std::lock_guard lock(state_mu_);
-        table_.with(id, [&](PageMetadata& p) {
-            p.in_flight = false;
-            p.transition(PageState::Error);
-        });
-        state_cv_.notify_all();  // wake callers waiting on this page
+        fail_claim_locked(id, [](PageMetadata&) {});
         throw;
     }
     const double us =
@@ -1902,7 +1939,12 @@ void Runtime::evict_host_to_nvme(PageId id) {
 
     {
         std::lock_guard lock(state_mu_);
-        host_.free(m.host_ptr, bytes);
+        try {
+            host_.free(m.host_ptr, bytes);
+        } catch (...) {
+            fail_claim_locked(id, [](PageMetadata&) {});
+            throw;
+        }
         table_.with(id, [&](PageMetadata& p) {
             p.host_ptr = nullptr;
             p.in_flight = false;
@@ -1963,13 +2005,10 @@ void Runtime::load_nvme_to_host(PageId id) {
         wait_for_store_io(op, bytes, "NVMe load");
     } catch (...) {
         std::lock_guard lock(state_mu_);
-        host_.free(host_ptr, bytes);
-        table_.with(id, [&](PageMetadata& p) {
+        fail_claim_locked(id, [&](PageMetadata& p) {
+            host_.free(host_ptr, bytes);
             p.host_ptr = nullptr;
-            p.in_flight = false;
-            p.transition(PageState::Error);
         });
-        state_cv_.notify_all();  // wake callers waiting on this page
         throw;
     }
     const double us =
@@ -2035,14 +2074,11 @@ void Runtime::promote_host_to_vram(PageId id) {
         device_copy_h2d(vram_ptr, m.host_ptr, bytes);
     } catch (...) {
         std::lock_guard lock(state_mu_);
-        vram_budget_.release(bytes);
-        device_free(vram_ptr);
-        table_.with(id, [&](PageMetadata& p) {
+        fail_claim_locked(id, [&](PageMetadata& p) {
+            device_free(vram_ptr);
             p.vram_ptr = nullptr;
-            p.in_flight = false;
-            p.transition(PageState::Error);
+            vram_budget_.release(bytes);
         });
-        state_cv_.notify_all();  // wake callers waiting on this page
         throw;
     }
     const double us =
@@ -2050,7 +2086,12 @@ void Runtime::promote_host_to_vram(PageId id) {
 
     {
         std::lock_guard lock(state_mu_);
-        host_.free(m.host_ptr, bytes);
+        try {
+            host_.free(m.host_ptr, bytes);
+        } catch (...) {
+            fail_claim_locked(id, [](PageMetadata&) {});
+            throw;
+        }
         table_.with(id, [&](PageMetadata& p) {
             p.host_ptr = nullptr;
             p.in_flight = false;
@@ -2121,15 +2162,21 @@ void Runtime::record_transfer(EventType type, PageId id, Tier src, Tier dst,
     emit_event(ev);
 }
 
-void Runtime::record_error(const Error& e) {
-    TelemetryEvent ev;
-    ev.type = EventType::ErrorEvent;
-    ev.error_code = error_code_name(e.code());
-    ev.reason = e.what();
-    if (!e.detail().empty()) {
-        ev.cuda_error = e.detail();
+void Runtime::record_error(const Error& e) noexcept {
+    // Runs in worker threads while an error is already being handled. A sink
+    // that cannot be written must not end the process there; the caller gets
+    // the original error through its request.
+    try {
+        TelemetryEvent ev;
+        ev.type = EventType::ErrorEvent;
+        ev.error_code = error_code_name(e.code());
+        ev.reason = e.what();
+        if (!e.detail().empty()) {
+            ev.cuda_error = e.detail();
+        }
+        emit_event(ev);
+    } catch (...) {
     }
-    emit_event(ev);
 }
 
 void Runtime::require_running() const {

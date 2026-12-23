@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -122,6 +123,11 @@ private:
     // resident host/device copy, including stale copies invalidated by writes.
     bool reserve_nvme_range_locked(uint64_t extent_count, uint64_t bytes,
                                    uint64_t& offset, PageId exclude);
+    // Requires state_mu_. Ends a claimed transfer in the Error state. `cleanup`
+    // releases what the transfer acquired; a handle it cannot release stays in
+    // the page for free_page() or shutdown() to retry.
+    void fail_claim_locked(PageId id,
+                           const std::function<void(PageMetadata&)>& cleanup);
     void evict_vram_to_host(PageId id);
     void evict_host_to_nvme(PageId id);
     void load_nvme_to_host(PageId id);
@@ -138,7 +144,7 @@ private:
     void record_transfer(EventType type, PageId id, Tier src, Tier dst,
                          uint64_t bytes, double us, const std::string& reason,
                          const std::string& path);
-    void record_error(const Error& e);
+    void record_error(const Error& e) noexcept;
     void worker_loop();
     void submit_demand(PageId id, Tier target);
     void submit_prefetch(PageId id, Tier target);

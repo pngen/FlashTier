@@ -551,8 +551,9 @@ StorageBackend::Info NvmeBackend::open(const std::string& path,
 
     impl_->iocp = CreateIoCompletionPort(impl_->file, nullptr, 0, 0);
     if (impl_->iocp == nullptr) {
+        const DWORD err = GetLastError();
         close();
-        throw Error(ErrorCode::Io, windows_error(GetLastError(), "CreateIoCompletionPort"));
+        throw Error(ErrorCode::Io, windows_error(err, "CreateIoCompletionPort"));
     }
 
     impl_->stopping = false;
@@ -838,16 +839,17 @@ void NvmeBackend::destroy_file(const std::string& path) {
         throw Error(ErrorCode::InvalidArgument, "store path is empty or contains NUL");
     }
     const std::wstring wide_path = utf8_path_to_wide(path);
-    // Deletion can transiently fail with a sharing violation (antivirus
-    // scan, lazy handle teardown); bounded retry keeps shutdown honest
-    // without blind polling.
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (DeleteFileW(wide_path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) {
-            return;
-        }
+    // Deletion can transiently fail with a sharing violation while another
+    // process (antivirus scan, indexer) holds the file open; retry for about
+    // two seconds before reporting the failure.
+    DWORD err = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (DeleteFileW(wide_path.c_str())) return;
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) return;
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    const DWORD err = GetLastError();
     throw Error(ErrorCode::Io, windows_error(err, "DeleteFile"), path);
 }
 

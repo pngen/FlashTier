@@ -212,6 +212,9 @@ endif()
 # CLI
 # ---------------------------------------------------------------------------
 add_executable(flashtier src/cli/main.cpp)
+if(MSVC)
+  target_sources(flashtier PRIVATE src/cli/flashtier.manifest)
+endif()
 flashtier_apply_warnings(flashtier)
 target_compile_definitions(flashtier PRIVATE
   FLASHTIER_VERSION="${PROJECT_VERSION}"

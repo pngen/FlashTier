@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include "cuda_compat.hpp"
 #include "flashtier/error.hpp"
 
 namespace flashtier {
@@ -254,11 +255,9 @@ DeviceCapabilities CudaBackend::probe_capabilities_for_device(
         if (cudaMallocManaged(&probe, 4096) == cudaSuccess) {
             caps.unified_memory = true;
             const cudaError_t pf =
-                cudaMemPrefetchAsync(probe, 4096, device_index);
+                cuda_compat::prefetch_to_device(probe, 4096, device_index);
             caps.memory_prefetch = pf == cudaSuccess;
-            const cudaError_t ad = cudaMemAdvise(probe, 4096,
-                                                 cudaMemAdviseSetPreferredLocation,
-                                                 device_index);
+            const cudaError_t ad = cuda_compat::prefer_device(probe, 4096, device_index);
             caps.memory_advice = ad == cudaSuccess;
             if (!caps.memory_prefetch || !caps.memory_advice) {
                 caps.note += "; runtime hint probe: prefetch " +
@@ -607,7 +606,7 @@ void CudaBackend::prefetch_to_device(void* ptr, std::size_t bytes) {
         }
     }
     DeviceRestore restore(device_index);
-    impl_->check(cudaMemPrefetchAsync(ptr, bytes, device_index),
+    impl_->check(cuda_compat::prefetch_to_device(ptr, bytes, device_index),
                  "cudaMemPrefetchAsync");
 }
 
@@ -635,8 +634,7 @@ void CudaBackend::advise_preferred_location(void* ptr, std::size_t bytes) {
         }
     }
     DeviceRestore restore(device_index);
-    impl_->check(cudaMemAdvise(ptr, bytes, cudaMemAdviseSetPreferredLocation,
-                               device_index),
+    impl_->check(cuda_compat::prefer_device(ptr, bytes, device_index),
                  "cudaMemAdvise");
 }
 

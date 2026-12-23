@@ -5,9 +5,12 @@
 // runs on every platform without hardware. A mock passing never counts as
 // validating a vendor backend.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -19,6 +22,15 @@ namespace flashtier {
 
 class MockDeviceBackend final : public DeviceBackend {
 public:
+    // Shared with the test, so a backend created by the runtime's registry
+    // stays controllable. The callbacks run before the copy, without mock locks.
+    struct Hooks {
+        std::function<void()> before_host_to_device;
+        std::function<void()> before_device_to_host;
+        std::atomic<bool> fail_transfer{false};
+        std::atomic<bool> fail_free{false};
+    };
+
     struct Config {
         uint64_t device_memory = 64ull * 1024 * 1024;  // 64 MiB fake VRAM
         uint64_t max_allocation = 16ull * 1024 * 1024; // 16 MiB per alloc
@@ -27,6 +39,7 @@ public:
         bool fail_open = false;       // inject open failure
         bool fail_transfer = false;   // inject transfer failures
         int device_count = 2;         // mock "multi-device" backend
+        std::shared_ptr<Hooks> hooks; // optional run-time control
     };
 
     explicit MockDeviceBackend(Config config = Config{}) : cfg_(std::move(config)) {}
@@ -150,6 +163,9 @@ public:
 
     void free(void* ptr) override {
         if (ptr == nullptr) return;
+        if (cfg_.hooks && cfg_.hooks->fail_free) {
+            throw Error(ErrorCode::Device, "mock: injected free failure");
+        }
         std::lock_guard lock(mu_);
         auto it = blocks_.find(ptr);
         if (it == blocks_.end()) {
@@ -190,12 +206,18 @@ public:
 
     void async_copy_host_to_device(void* dst_device, const void* src_host,
                                    std::size_t bytes, DeviceStream*) override {
+        if (cfg_.hooks && cfg_.hooks->before_host_to_device) {
+            cfg_.hooks->before_host_to_device();
+        }
         transfer_guard();
         std::memcpy(dst_device, src_host, bytes);
     }
 
     void async_copy_device_to_host(void* dst_host, const void* src_device,
                                    std::size_t bytes, DeviceStream*) override {
+        if (cfg_.hooks && cfg_.hooks->before_device_to_host) {
+            cfg_.hooks->before_device_to_host();
+        }
         transfer_guard();
         std::memcpy(dst_host, src_device, bytes);
     }
@@ -250,7 +272,7 @@ private:
     };
 
     void transfer_guard() {
-        if (cfg_.fail_transfer) {
+        if (cfg_.fail_transfer || (cfg_.hooks && cfg_.hooks->fail_transfer)) {
             throw Error(ErrorCode::Device, "mock: injected transfer failure");
         }
     }
